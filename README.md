@@ -24,7 +24,7 @@ Windows 托盘小工具，用来查看 MCHOSE A5 鼠标和 VXE V87 键盘的电�
 需要 Windows 和 .NET Framework 4.x 自带的 `csc.exe`：
 
 ```bat
-csc -target:winexe -optimize -out:DeviceBatteryTray.exe ^
+csc -target:winexe -optimize -win32icon:app.ico -out:DeviceBatteryTray.exe ^
   -r:System.Windows.Forms.dll -r:System.Drawing.dll DeviceBatteryTray.cs
 ```
 
