@@ -426,6 +426,7 @@ namespace DeviceBatteryTray
         public bool Charging;
         public bool Full;
         public bool IsSleeping;
+        public bool IsOffline;
         public string Error;
 
         public static BatteryReading Ok(int percent, bool charging, bool full)
@@ -454,6 +455,16 @@ namespace DeviceBatteryTray
             return r;
         }
 
+        // The 2.4G dongle is still enumerated but answers A4 "not linked": the
+        // device is powered off or running on its cable. This is not an error.
+        public static BatteryReading Offline()
+        {
+            BatteryReading r = new BatteryReading();
+            r.Connected = true;
+            r.IsOffline = true;
+            return r;
+        }
+
         public static BatteryReading Failed(string error)
         {
             BatteryReading r = new BatteryReading();
@@ -467,6 +478,7 @@ namespace DeviceBatteryTray
             if (!Connected) return "not-connected";
             if (Success) return "ok " + Percent + "%" + (Charging ? " charging" : (Full ? " full" : ""));
             if (IsSleeping) return "sleeping";
+            if (IsOffline) return "offline";
             return "error:" + (Error == null ? "" : Error);
         }
     }
@@ -605,6 +617,7 @@ namespace DeviceBatteryTray
             // stays present but answers with an A4 "not linked" frame.
             ushort[] pids = new ushort[] { 0xF019, 0xF017, 0xF013, 0xF015 };
             bool foundAny = false;
+            bool unlinked = false;
 
             for (int p = 0; p < pids.Length; p++)
             {
@@ -635,9 +648,19 @@ namespace DeviceBatteryTray
                             response[3] = 0x02;
                             if (Native.HidD_GetFeature(handle, response, response.Length))
                             {
-                                Log.Write("mouse pid=0x" + pids[p].ToString("X4") + " raw=" + BitConverter.ToString(response));
                                 int percent = response[8];
                                 int chargeRaw = response[7];
+                                if (response[1] == 0xA4)
+                                {
+                                    // "Not linked" is a definitive answer, observed on both
+                                    // attempts in practice, so stop retrying this interface and
+                                    // move on to the wired PID. Keep the line short: this is
+                                    // the normal case whenever the mouse is off.
+                                    Log.Write("mouse pid=0x" + pids[p].ToString("X4") + " unlinked (A4)");
+                                    unlinked = true;
+                                    break;
+                                }
+                                Log.Write("mouse pid=0x" + pids[p].ToString("X4") + " raw=" + BitConverter.ToString(response));
                                 if (response[1] == 0xA1 && response[6] == 0x83 && percent <= 100 && chargeRaw <= 2)
                                 {
                                     return BatteryReading.Ok(percent, chargeRaw == 1, chargeRaw == 2);
@@ -654,6 +677,7 @@ namespace DeviceBatteryTray
             }
 
             if (!foundAny) return BatteryReading.NotFound();
+            if (unlinked) return BatteryReading.Offline();
             return BatteryReading.Failed("未读到电量");
         }
 
@@ -1355,8 +1379,10 @@ namespace DeviceBatteryTray
             bool sleeping = !loading && card.Reading.IsSleeping;
             bool failed = !loading && connected && !success && !sleeping;
             bool notConnected = !loading && !connected;
+            bool offline = !loading && card.Reading.IsOffline;
+            bool online = connected && !offline;
 
-            Color iconColor = connected ? Color.FromArgb(176, 186, 202) : Color.FromArgb(90, 96, 106);
+            Color iconColor = online ? Color.FromArgb(176, 186, 202) : Color.FromArgb(90, 96, 106);
             RectangleF badge = new RectangleF(rect.X, rect.Y + S(9), S(30), S(30));
             if (card.IsMouse)
             {
@@ -1368,18 +1394,18 @@ namespace DeviceBatteryTray
             }
 
             float textX = rect.X + S(40);
-            using (SolidBrush b = new SolidBrush(connected ? Color.FromArgb(128, 137, 151) : Color.FromArgb(84, 89, 98)))
+            using (SolidBrush b = new SolidBrush(online ? Color.FromArgb(128, 137, 151) : Color.FromArgb(84, 89, 98)))
             {
                 g.DrawString(card.IsMouse ? "鼠标" : "键盘", _labelFont, b, textX, rect.Y + S(4));
             }
 
-            Color brandColor = connected ? Color.FromArgb(128, 149, 174) : Color.FromArgb(82, 88, 98);
+            Color brandColor = online ? Color.FromArgb(128, 149, 174) : Color.FromArgb(82, 88, 98);
             using (SolidBrush b = new SolidBrush(brandColor))
             {
                 g.DrawString(card.Brand, _brandFont, b, textX, rect.Y + S(15));
             }
 
-            Color modelColor = connected ? Color.FromArgb(206, 211, 219) : Color.FromArgb(100, 105, 114);
+            Color modelColor = online ? Color.FromArgb(206, 211, 219) : Color.FromArgb(100, 105, 114);
             using (SolidBrush shadow = new SolidBrush(Color.FromArgb(45, 0, 0, 0)))
             {
                 g.DrawString(card.Model, _modelFont, shadow, textX, rect.Y + S(29));
@@ -1465,6 +1491,10 @@ namespace DeviceBatteryTray
             else if (sleeping)
             {
                 status = "休眠";
+            }
+            else if (offline)
+            {
+                status = "未连接";
             }
             else if (failed)
             {
@@ -1847,6 +1877,7 @@ namespace DeviceBatteryTray
 
     internal static class Log
     {
+        private const long MaxBytes = 2 * 1024 * 1024;
         private static readonly object Sync = new object();
 
         public static void Write(string message)
@@ -1856,10 +1887,24 @@ namespace DeviceBatteryTray
                 string path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "DeviceBatteryTray.log");
                 lock (Sync)
                 {
-                    File.AppendAllText(path, DateTime.Now.ToString("HH:mm:ss") + " " + message + Environment.NewLine);
+                    try
+                    {
+                        FileInfo current = new FileInfo(path);
+                        if (current.Exists && current.Length >= MaxBytes) Rotate(path);
+                    }
+                    catch { }
+
+                    File.AppendAllText(path, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + message + Environment.NewLine);
                 }
             }
             catch { }
+        }
+
+        private static void Rotate(string path)
+        {
+            string backup = Path.Combine(Path.GetDirectoryName(path), "DeviceBatteryTray.1.log");
+            if (File.Exists(backup)) File.Delete(backup);
+            File.Move(path, backup);
         }
     }
 

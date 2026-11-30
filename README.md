@@ -19,12 +19,33 @@ Windows 托盘小工具，用来查看 MCHOSE A5 鼠标和 VXE V87 键盘的电�
 2. 图标会出现在系统托盘（可能在 `^` 溢出区）。
 3. 左键打开/收起面板；右键菜单可以立即刷新、调整毛玻璃透明度或退出。
 
+启动参数：
+
+| 参数 | 作用 |
+| --- | --- |
+| `--open` | 启动后直接展开面板 |
+| `--pinned` | 面板不因失焦自动收起 |
+| `--preview` | 用假数据渲染面板，不读取硬件（调界面时用） |
+
 ## 编译
 
-需要 Windows 和 .NET Framework 4.x 自带的 `csc.exe`：
+需要 Windows 和 .NET Framework 4.x（`csc.exe` 随框架自带）。一条命令完成编译，脚本会自行定位编译器并把 `app.ico` 嵌入可执行文件：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
+```
+
+默认输出到仓库根目录；也可以指定输出目录并在编译后直接运行：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -OutputDirectory .\bin -Run
+```
+
+需要手工调用编译器时：
 
 ```bat
-csc -target:winexe -optimize -win32icon:app.ico -out:DeviceBatteryTray.exe ^
+%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe -target:winexe -optimize ^
+  -win32icon:app.ico -out:DeviceBatteryTray.exe ^
   -r:System.Windows.Forms.dll -r:System.Drawing.dll DeviceBatteryTray.cs
 ```
 
@@ -33,5 +54,6 @@ csc -target:winexe -optimize -win32icon:app.ico -out:DeviceBatteryTray.exe ^
 ## 说明
 
 - 当前针对 MCHOSE A5 和 VXE V87 的 VID/PID 与 HID 协议，接入其他设备需要修改 `DeviceReader`。
-- 设置保存在 `%LOCALAPPDATA%\DeviceBatteryTray\`，运行日志写在程序所在目录。
+- 设置保存在 `%LOCALAPPDATA%\DeviceBatteryTray\`，运行日志写在程序所在目录。日志每行带日期时间，超过 2 MB 自动轮转为 `DeviceBatteryTray.1.log`（只保留一份备份）。
+- 鼠标关机或走线充电时，接收器仍在但回报 `A4`（未连接），面板显示「上次读数」或「未连接」，并按正常状态处理，不当作读取失败。
 - 完全本地运行，不发送任何网络请求。
