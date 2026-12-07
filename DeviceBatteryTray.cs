@@ -33,6 +33,7 @@ namespace DeviceBatteryTray
                 bool openNow = false;
                 bool preview = false;
                 bool pinned = false;
+                bool openSettings = false;
                 if (args != null)
                 {
                     for (int i = 0; i < args.Length; i++)
@@ -40,12 +41,13 @@ namespace DeviceBatteryTray
                         if (string.Equals(args[i], "--open", StringComparison.OrdinalIgnoreCase)) openNow = true;
                         if (string.Equals(args[i], "--preview", StringComparison.OrdinalIgnoreCase)) preview = true;
                         if (string.Equals(args[i], "--pinned", StringComparison.OrdinalIgnoreCase)) pinned = true;
+                        if (string.Equals(args[i], "--settings", StringComparison.OrdinalIgnoreCase)) openSettings = true;
                     }
                 }
 
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                using (TrayApp app = new TrayApp(openEvent, openNow, preview, pinned))
+                using (TrayApp app = new TrayApp(openEvent, openNow, preview, pinned, openSettings))
                 {
                     Application.Run(app);
                 }
@@ -59,10 +61,9 @@ namespace DeviceBatteryTray
         private readonly NotifyIcon _tray;
         private readonly ContextMenuStrip _menu;
         private readonly BatteryPanel _panel;
-        private static readonly string[] GlassLabels = { "极透", "通透", "标准", "厚重" };
-        private ToolStripMenuItem[] _glassItems;
-        private int _glassLevel = 2;
-        private bool _previewAfterMenu;
+        private readonly Appearance _appearance;
+        private readonly bool _pinned;
+        private SettingsForm _settings;
         private readonly EventWaitHandle _openEvent;
         private readonly Thread _eventThread;
         private readonly bool _preview;
@@ -78,13 +79,14 @@ namespace DeviceBatteryTray
         private bool _wasVisibleOnDown;
         private bool _disposed;
 
-        public TrayApp(EventWaitHandle openEvent, bool openNow, bool preview, bool pinned)
+        public TrayApp(EventWaitHandle openEvent, bool openNow, bool preview, bool pinned, bool openSettings)
         {
             _openEvent = openEvent;
             _preview = preview;
-            _glassLevel = LastState.LoadGlassLevel();
+            _pinned = pinned;
+            _appearance = LastState.LoadAppearance();
             _panel = new BatteryPanel(this, pinned);
-            _panel.SetGlassLevel(_glassLevel);
+            _panel.SetAppearance(_appearance);
             _panel.Handle.ToString();
             _mouseLastReal = LastState.LoadMousePercent();
             if (_mouseLastReal >= 0) _panel.SetLastRealMouse(_mouseLastReal);
@@ -138,6 +140,19 @@ namespace DeviceBatteryTray
                 showTimer.Start();
             }
 
+            if (openSettings)
+            {
+                System.Windows.Forms.Timer settingsTimer = new System.Windows.Forms.Timer();
+                settingsTimer.Interval = 600;
+                settingsTimer.Tick += delegate
+                {
+                    settingsTimer.Stop();
+                    settingsTimer.Dispose();
+                    OpenSettings();
+                };
+                settingsTimer.Start();
+            }
+
             Log.Write("started preview=" + preview + " openNow=" + openNow);
         }
 
@@ -159,48 +174,58 @@ namespace DeviceBatteryTray
             ToolStripMenuItem exit = new ToolStripMenuItem("退出");
             exit.Click += delegate { ExitApp(); };
 
-            ToolStripMenuItem glass = new ToolStripMenuItem("毛玻璃透明度");
-            _glassItems = new ToolStripMenuItem[GlassLabels.Length];
-            for (int i = 0; i < GlassLabels.Length; i++)
-            {
-                int level = i;
-                ToolStripMenuItem item = new ToolStripMenuItem(GlassLabels[i]);
-                item.Click += delegate { ApplyGlassLevel(level); };
-                _glassItems[i] = item;
-                glass.DropDownItems.Add(item);
-            }
+            ToolStripMenuItem settings = new ToolStripMenuItem("设置");
+            settings.Click += delegate { OpenSettings(); };
 
             menu.Items.Add(open);
             menu.Items.Add(refresh);
-            menu.Items.Add(glass);
+            menu.Items.Add(settings);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(exit);
-            menu.Closed += delegate
-            {
-                if (!_previewAfterMenu) return;
-                _previewAfterMenu = false;
-                if (!_stopping && _panel != null) _panel.ShowPanel(false);
-            };
-            UpdateGlassChecks();
             return menu;
         }
 
-        private void ApplyGlassLevel(int level)
+        public bool SettingsOpen
         {
-            _glassLevel = Math.Max(0, Math.Min(GlassLabels.Length - 1, level));
-            LastState.SaveGlassLevel(_glassLevel);
-            _panel.SetGlassLevel(_glassLevel);
-            _previewAfterMenu = true;
-            UpdateGlassChecks();
-            Log.Write("glass level=" + _glassLevel);
+            get { return _settings != null && !_settings.IsDisposed && _settings.Visible; }
         }
 
-        private void UpdateGlassChecks()
+        public void OpenSettings()
         {
-            if (_glassItems == null) return;
-            for (int i = 0; i < _glassItems.Length; i++)
+            if (_settings != null && !_settings.IsDisposed)
             {
-                _glassItems[i].Text = (i == _glassLevel ? "✓ " : "") + GlassLabels[i];
+                _settings.Activate();
+                return;
+            }
+
+            _panel.ShowPanel(false);
+            _settings = new SettingsForm(this, _appearance);
+            Screen screen = Screen.FromPoint(_panel.Location);
+            Rectangle work = screen.WorkingArea;
+            int x = _panel.Left - _settings.Width - 12;
+            int y = _panel.Bottom - _settings.Height;
+            if (x < work.Left + 8) x = Math.Min(_panel.Right + 12, work.Right - _settings.Width - 8);
+            x = Math.Max(work.Left + 8, Math.Min(x, work.Right - _settings.Width - 8));
+            y = Math.Max(work.Top + 8, Math.Min(y, work.Bottom - _settings.Height - 8));
+            _settings.Location = new Point(x, y);
+            _settings.FormClosed += delegate
+            {
+                _settings = null;
+                if (!_pinned && !_stopping) _panel.HidePanel();
+            };
+            _settings.Show();
+            _settings.Activate();
+            Log.Write("settings opened");
+        }
+
+        public void ApplyAppearance(bool persist)
+        {
+            _panel.SetAppearance(_appearance);
+            if (persist)
+            {
+                LastState.SaveAppearance(_appearance);
+                Log.Write("appearance transparency=" + _appearance.Transparency
+                    + " panel=" + _appearance.PanelPreset + " text=" + _appearance.TextPreset);
             }
         }
 
@@ -386,6 +411,7 @@ namespace DeviceBatteryTray
                     _tray.Dispose();
                 }
                 if (_menu != null) _menu.Dispose();
+                if (_settings != null) _settings.Dispose();
                 if (_currentIcon != null) _currentIcon.Dispose();
                 if (_currentHIcon != IntPtr.Zero)
                 {
@@ -801,6 +827,143 @@ namespace DeviceBatteryTray
         }
     }
 
+    internal struct TextPalette
+    {
+        public readonly Color Primary;
+        public readonly Color Secondary;
+        public readonly Color Accent;
+        public readonly Color Icon;
+
+        public TextPalette(Color primary, Color secondary, Color accent, Color icon)
+        {
+            Primary = primary;
+            Secondary = secondary;
+            Accent = accent;
+            Icon = icon;
+        }
+
+        public static TextPalette FromPrimary(Color primary)
+        {
+            return new TextPalette(primary,
+                UiDraw.Scale(primary, 0.62f),
+                UiDraw.Scale(primary, 0.75f),
+                UiDraw.Scale(primary, 0.86f));
+        }
+    }
+
+    internal sealed class Appearance
+    {
+        public static readonly Color[] PanelPresets =
+        {
+            Color.FromArgb(44, 51, 63),
+            Color.FromArgb(26, 27, 31),
+            Color.FromArgb(62, 53, 44),
+            Color.FromArgb(38, 54, 47),
+            Color.FromArgb(52, 45, 66)
+        };
+        public static readonly string[] PanelPresetNames = { "石墨蓝", "曜石黑", "暖沙", "松绿", "雾紫", "自定义" };
+        public static readonly TextPalette[] TextPresets =
+        {
+            new TextPalette(Color.FromArgb(206, 211, 219), Color.FromArgb(128, 137, 151),
+                Color.FromArgb(128, 149, 174), Color.FromArgb(176, 186, 202)),
+            new TextPalette(Color.FromArgb(245, 247, 250), Color.FromArgb(168, 174, 184),
+                Color.FromArgb(205, 212, 224), Color.FromArgb(212, 218, 228)),
+            new TextPalette(Color.FromArgb(242, 233, 219), Color.FromArgb(180, 169, 151),
+                Color.FromArgb(216, 198, 168), Color.FromArgb(218, 208, 190)),
+            new TextPalette(Color.FromArgb(199, 224, 248), Color.FromArgb(128, 157, 190),
+                Color.FromArgb(139, 181, 226), Color.FromArgb(168, 198, 229))
+        };
+        public static readonly string[] TextPresetNames = { "默认", "纯白", "暖白", "冷蓝", "自定" };
+        public const int CustomPanelIndex = 5;
+        public const int CustomTextIndex = 4;
+
+        public int Transparency = 22;
+        public int PanelPreset;
+        public Color CustomPanel = PanelPresets[0];
+        public int TextPreset;
+        public Color CustomText = TextPresets[0].Primary;
+
+        public static Appearance CreateDefault()
+        {
+            return new Appearance();
+        }
+
+        public void Reset()
+        {
+            Transparency = 22;
+            PanelPreset = 0;
+            CustomPanel = PanelPresets[0];
+            TextPreset = 0;
+            CustomText = TextPresets[0].Primary;
+        }
+
+        public Color PanelBase
+        {
+            get
+            {
+                if (PanelPreset >= 0 && PanelPreset < PanelPresets.Length) return PanelPresets[PanelPreset];
+                return CustomPanel;
+            }
+        }
+
+        public int TopAlpha
+        {
+            get
+            {
+                int alpha = (int)Math.Round(255f * (1f - Transparency / 100f));
+                if (alpha < 20) alpha = 20;
+                if (alpha > 250) alpha = 250;
+                return alpha;
+            }
+        }
+
+        public Color PanelTop
+        {
+            get { return Color.FromArgb(TopAlpha, PanelBase); }
+        }
+
+        public Color PanelBottom
+        {
+            get { return Color.FromArgb(Math.Min(255, TopAlpha + 25), UiDraw.Scale(PanelBase, 0.55f)); }
+        }
+
+        public int SheenAlpha
+        {
+            get
+            {
+                int sheen = 40 - (TopAlpha - 100) * 36 / 135;
+                if (sheen < 4) sheen = 4;
+                if (sheen > 40) sheen = 40;
+                return sheen;
+            }
+        }
+
+        public int BorderAlpha
+        {
+            get
+            {
+                int border = 55 - (TopAlpha - 100) * 33 / 135;
+                if (border < 22) border = 22;
+                if (border > 55) border = 55;
+                return border;
+            }
+        }
+
+        public Color BorderColor
+        {
+            get { return UiDraw.Mix(UiDraw.Lighten(PanelBase, 0.5f), Color.FromArgb(148, 168, 198), 0.45f); }
+        }
+
+        public TextPalette Text
+        {
+            get
+            {
+                if (TextPreset >= 0 && TextPreset < TextPresets.Length) return TextPresets[TextPreset];
+                return TextPalette.FromPrimary(CustomText);
+            }
+        }
+    }
+
     internal sealed class BatteryPanel : Form
     {
         private readonly TrayApp _app;
@@ -813,23 +976,7 @@ namespace DeviceBatteryTray
         private readonly Font _modelFont;
         private readonly Font _pctFont;
         private readonly Font _statusFont;
-        private static readonly Color[] GlassPanelTop =
-        {
-            Color.FromArgb(100, 80, 92, 112),
-            Color.FromArgb(145, 58, 68, 84),
-            Color.FromArgb(200, 44, 51, 63),
-            Color.FromArgb(235, 32, 37, 47)
-        };
-        private static readonly Color[] GlassPanelBottom =
-        {
-            Color.FromArgb(130, 58, 68, 84),
-            Color.FromArgb(175, 40, 48, 60),
-            Color.FromArgb(225, 24, 29, 37),
-            Color.FromArgb(250, 18, 21, 27)
-        };
-        private static readonly int[] PanelSheen = { 40, 26, 12, 4 };
-        private static readonly int[] PanelBorder = { 55, 42, 30, 22 };
-        private int _glassLevel = 2;
+        private Appearance _appearance = Appearance.CreateDefault();
         private readonly System.Windows.Forms.Timer _fadeTimer;
         private readonly System.Windows.Forms.Timer _spinTimer;
         private RectangleF _refreshRect;
@@ -1022,17 +1169,11 @@ namespace DeviceBatteryTray
             }
         }
 
-        public void SetGlassLevel(int level)
+        public void SetAppearance(Appearance appearance)
         {
-            level = Math.Max(0, Math.Min(3, level));
-            if (level == _glassLevel) return;
-            _glassLevel = level;
+            if (appearance == null) return;
+            _appearance = appearance;
             RefreshSurface();
-        }
-
-        private int GlassIndex
-        {
-            get { return Math.Max(0, Math.Min(3, _glassLevel)); }
         }
 
         public void ShowPanel(bool nearCursor)
@@ -1089,6 +1230,7 @@ namespace DeviceBatteryTray
         private void PanelDeactivate(object sender, EventArgs e)
         {
             if (_pinned || _dragging || DateTime.Now < _suppressUntil) return;
+            if (_app != null && _app.SettingsOpen) return;
             HidePanel();
         }
 
@@ -1307,11 +1449,10 @@ namespace DeviceBatteryTray
         private void DrawPanelContent(Graphics g)
         {
             RectangleF full = new RectangleF(0, 0, Width, Height);
-            int glass = GlassIndex;
             using (GraphicsPath outer = UiDraw.RoundedRect(full, S(12)))
             {
                 using (LinearGradientBrush background = new LinearGradientBrush(full,
-                    GlassPanelTop[glass], GlassPanelBottom[glass], LinearGradientMode.ForwardDiagonal))
+                    _appearance.PanelTop, _appearance.PanelBottom, LinearGradientMode.ForwardDiagonal))
                 {
                     g.FillPath(background, outer);
                 }
@@ -1323,7 +1464,7 @@ namespace DeviceBatteryTray
                     glowPath.AddEllipse(new RectangleF(-Width * 0.35f, -Height * 0.9f, Width * 1.3f, Height * 1.8f));
                     using (PathGradientBrush glow = new PathGradientBrush(glowPath))
                     {
-                        glow.CenterColor = Color.FromArgb(PanelSheen[glass], 255, 255, 255);
+                        glow.CenterColor = Color.FromArgb(_appearance.SheenAlpha, 255, 255, 255);
                         glow.SurroundColors = new Color[] { Color.FromArgb(0, 255, 255, 255) };
                         glow.CenterPoint = new PointF(Width * 0.25f, Height * 0.12f);
                         g.FillPath(glow, glowPath);
@@ -1332,7 +1473,7 @@ namespace DeviceBatteryTray
                 g.Restore(state);
             }
 
-            using (Pen border = new Pen(Color.FromArgb(PanelBorder[glass], 148, 168, 198), 1f))
+            using (Pen border = new Pen(Color.FromArgb(_appearance.BorderAlpha, _appearance.BorderColor), 1f))
             using (GraphicsPath outline = UiDraw.RoundedRect(new RectangleF(0.5f, 0.5f, Width - 1, Height - 1), S(12)))
             {
                 g.DrawPath(border, outline);
@@ -1345,10 +1486,11 @@ namespace DeviceBatteryTray
 
         private void DrawRefreshButton(Graphics g)
         {
+            TextPalette pal = _appearance.Text;
             bool spinning = _busy || _spinVisible;
             Color color = spinning
-                ? Color.FromArgb(112, 121, 135)
-                : (_refreshHover ? Color.FromArgb(228, 234, 243) : Color.FromArgb(150, 161, 176));
+                ? UiDraw.Scale(pal.Secondary, 0.87f)
+                : (_refreshHover ? UiDraw.Lighten(pal.Primary, 0.16f) : UiDraw.Lighten(pal.Secondary, 0.17f));
             RectangleF inner = new RectangleF(_refreshRect.X + S(2.5f), _refreshRect.Y + S(2.5f), S(11), S(11));
             using (Pen pen = new Pen(color, S(1.1f)))
             {
@@ -1382,7 +1524,8 @@ namespace DeviceBatteryTray
             bool offline = !loading && card.Reading.IsOffline;
             bool online = connected && !offline;
 
-            Color iconColor = online ? Color.FromArgb(176, 186, 202) : Color.FromArgb(90, 96, 106);
+            TextPalette pal = _appearance.Text;
+            Color iconColor = online ? pal.Icon : UiDraw.Scale(pal.Icon, 0.51f);
             RectangleF badge = new RectangleF(rect.X, rect.Y + S(9), S(30), S(30));
             if (card.IsMouse)
             {
@@ -1394,18 +1537,18 @@ namespace DeviceBatteryTray
             }
 
             float textX = rect.X + S(40);
-            using (SolidBrush b = new SolidBrush(online ? Color.FromArgb(128, 137, 151) : Color.FromArgb(84, 89, 98)))
+            using (SolidBrush b = new SolidBrush(online ? pal.Secondary : UiDraw.Scale(pal.Secondary, 0.65f)))
             {
                 g.DrawString(card.IsMouse ? "鼠标" : "键盘", _labelFont, b, textX, rect.Y + S(4));
             }
 
-            Color brandColor = online ? Color.FromArgb(128, 149, 174) : Color.FromArgb(82, 88, 98);
+            Color brandColor = online ? pal.Accent : UiDraw.Scale(pal.Accent, 0.64f);
             using (SolidBrush b = new SolidBrush(brandColor))
             {
                 g.DrawString(card.Brand, _brandFont, b, textX, rect.Y + S(15));
             }
 
-            Color modelColor = online ? Color.FromArgb(206, 211, 219) : Color.FromArgb(100, 105, 114);
+            Color modelColor = online ? pal.Primary : UiDraw.Scale(pal.Primary, 0.485f);
             using (SolidBrush shadow = new SolidBrush(Color.FromArgb(45, 0, 0, 0)))
             {
                 g.DrawString(card.Model, _modelFont, shadow, textX, rect.Y + S(29));
@@ -1439,9 +1582,9 @@ namespace DeviceBatteryTray
             }
 
             Color percentColor;
-            if (stale) percentColor = Color.FromArgb(142, 147, 156);
-            else if (success) percentColor = Color.FromArgb(212, 216, 223);
-            else percentColor = Color.FromArgb(120, 125, 134);
+            if (stale) percentColor = UiDraw.Scale(pal.Primary, 0.69f);
+            else if (success) percentColor = UiDraw.Lighten(pal.Primary, 0.03f);
+            else percentColor = UiDraw.Scale(pal.Primary, 0.58f);
 
             string percentText = displayPercent >= 0 ? displayPercent + "%" : "--";
             SizeF percentSize = g.MeasureString(percentText, _pctFont);
@@ -1468,7 +1611,7 @@ namespace DeviceBatteryTray
             if (charging)
             {
                 UiDraw.DrawBolt(g, new RectangleF(rect.Right - S(16), rect.Y + S(16), S(7), S(11)),
-                    Color.FromArgb(214, 226, 242), 0f);
+                    UiDraw.Lighten(pal.Primary, 0.10f), 0f);
             }
 
             string status = null;
@@ -1504,7 +1647,7 @@ namespace DeviceBatteryTray
             if (!string.IsNullOrEmpty(status))
             {
                 SizeF statusSize = g.MeasureString(status, _statusFont);
-                using (SolidBrush b = new SolidBrush(Color.FromArgb(124, 130, 141)))
+                using (SolidBrush b = new SolidBrush(UiDraw.Scale(pal.Secondary, 0.96f)))
                 {
                     g.DrawString(status, _statusFont, b, percentRight - statusSize.Width, rect.Y + S(33));
                 }
@@ -1525,6 +1668,676 @@ namespace DeviceBatteryTray
                 _modelFont.Dispose();
                 _pctFont.Dispose();
                 _statusFont.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    internal sealed class SettingsForm : Form
+    {
+        private const float LogicalWidth = 296f;
+        private const float LogicalHeight = 330f;
+        private readonly TrayApp _app;
+        private readonly Appearance _appearance;
+        private readonly float _scale;
+        private readonly Font _titleFont;
+        private readonly Font _sectionFont;
+        private readonly Font _valueFont;
+        private readonly Font _chipFont;
+        private readonly Font _chipLabelFont;
+        private readonly Font _resetFont;
+        private RectangleF _closeRect;
+        private RectangleF _sliderHit;
+        private RectangleF _resetRect;
+        private RectangleF[] _swatchRects;
+        private RectangleF[] _chipRects;
+        private float _trackX;
+        private float _trackW;
+        private float _trackY;
+        private bool _hoverClose;
+        private bool _hoverReset;
+        private bool _hoverCollapse;
+        private int _hoverSwatch = -1;
+        private int _hoverChip = -1;
+        private int _dragStrip = -1;
+        private int _pickerTarget = -1;
+        private float _hue;
+        private float _sat;
+        private float _val;
+        private RectangleF _collapseRect;
+        private RectangleF _previewRect;
+        private RectangleF[] _stripHits;
+        private float _stripX;
+        private float _stripW;
+        private float[] _stripYs;
+        private bool _windowDrag;
+        private Point _dragOffset;
+
+        public SettingsForm(TrayApp app, Appearance appearance)
+        {
+            _app = app;
+            _appearance = appearance;
+            using (Graphics g = Graphics.FromHwnd(IntPtr.Zero))
+            {
+                _scale = g.DpiX / 96f;
+            }
+            if (_scale < 0.9f) _scale = 1f;
+            if (_scale > 2.5f) _scale = 2.5f;
+
+            this.AutoScaleMode = AutoScaleMode.None;
+            this.FormBorderStyle = FormBorderStyle.None;
+            this.ShowInTaskbar = false;
+            this.TopMost = true;
+            this.StartPosition = FormStartPosition.Manual;
+            this.BackColor = Color.FromArgb(32, 35, 42);
+            this.DoubleBuffered = true;
+            this.KeyPreview = true;
+            this.Text = "DeviceBatteryTraySettings";
+            this.SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                          ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+
+            _titleFont = new Font("Microsoft YaHei UI", 10.5f, FontStyle.Bold, GraphicsUnit.Point);
+            _sectionFont = new Font("Microsoft YaHei UI", 7.5f, FontStyle.Regular, GraphicsUnit.Point);
+            _valueFont = new Font("Segoe UI", 8.5f, FontStyle.Regular, GraphicsUnit.Point);
+            _chipFont = new Font("Segoe UI", 9.5f, FontStyle.Regular, GraphicsUnit.Point);
+            _chipLabelFont = new Font("Microsoft YaHei UI", 6.5f, FontStyle.Regular, GraphicsUnit.Point);
+            _resetFont = new Font("Microsoft YaHei UI", 7.5f, FontStyle.Regular, GraphicsUnit.Point);
+
+            this.ClientSize = new Size(SI(LogicalWidth), SI(LogicalHeight));
+            UpdateLayout();
+            this.Resize += delegate { UpdateLayout(); };
+            this.MouseDown += SettingsMouseDown;
+            this.MouseMove += SettingsMouseMove;
+            this.MouseUp += SettingsMouseUp;
+            this.MouseLeave += delegate { ClearHover(); };
+            this.KeyDown += delegate(object sender, KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.Escape) Close();
+            };
+        }
+
+        private int SI(float value)
+        {
+            return (int)Math.Round(value * _scale);
+        }
+
+        private float S(float value)
+        {
+            return value * _scale;
+        }
+
+        private void UpdateLayout()
+        {
+            float w = LogicalWidth;
+            _closeRect = new RectangleF(S(w - 38), S(14), S(24), S(24));
+            _trackX = S(20);
+            _trackW = S(w - 40);
+            _trackY = S(88);
+            _sliderHit = new RectangleF(S(14), S(76), S(w - 28), S(26));
+            _swatchRects = new RectangleF[6];
+            for (int i = 0; i < 6; i++)
+            {
+                _swatchRects[i] = new RectangleF(S(20 + i * 38), S(146), S(26), S(26));
+            }
+            _chipRects = new RectangleF[5];
+            for (int i = 0; i < 5; i++)
+            {
+                _chipRects[i] = new RectangleF(S(20 + i * 52), S(220), S(44), S(34));
+            }
+            bool pickerOpen = _pickerTarget >= 0;
+            _resetRect = new RectangleF(S(16), S(pickerOpen ? 396f : 292f), S(90), S(22));
+            if (pickerOpen)
+            {
+                _collapseRect = new RectangleF(S(w - 64), S(282), S(40), S(20));
+                _previewRect = new RectangleF(S(w - 38), S(283), S(18), S(18));
+                _stripX = S(56);
+                _stripW = S(w - 76);
+                _stripYs = new float[] { S(316), S(344), S(372) };
+                _stripHits = new RectangleF[3];
+                for (int i = 0; i < 3; i++)
+                {
+                    _stripHits[i] = new RectangleF(S(50), _stripYs[i] - S(10), S(w - 64), S(24));
+                }
+            }
+            int targetHeight = SI(pickerOpen ? 430f : LogicalHeight);
+            if (ClientSize.Height != targetHeight)
+            {
+                ClientSize = new Size(SI(w), targetHeight);
+                ClampToScreen();
+            }
+        }
+
+        private void ClampToScreen()
+        {
+            Screen screen = Screen.FromPoint(Location);
+            Rectangle work = screen.WorkingArea;
+            int x = Math.Max(work.Left + 8, Math.Min(Left, work.Right - Width - 8));
+            int y = Math.Max(work.Top + 8, Math.Min(Top, work.Bottom - Height - 8));
+            if (x != Left || y != Top) Location = new Point(x, y);
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            try
+            {
+                int cornerPreference = 2;
+                Native.DwmSetWindowAttribute(Handle, 33, ref cornerPreference, 4);
+            }
+            catch { }
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+
+            float w = Width;
+            float h = Height;
+            using (GraphicsPath card = UiDraw.RoundedRect(new RectangleF(0, 0, w, h), S(8)))
+            using (SolidBrush bg = new SolidBrush(Color.FromArgb(32, 35, 42)))
+            {
+                g.FillPath(bg, card);
+            }
+            using (GraphicsPath outline = UiDraw.RoundedRect(new RectangleF(0.5f, 0.5f, w - 1, h - 1), S(8)))
+            using (Pen border = new Pen(Color.FromArgb(52, 58, 70), 1f))
+            {
+                g.DrawPath(border, outline);
+            }
+
+            using (SolidBrush b = new SolidBrush(Color.FromArgb(228, 233, 242)))
+            {
+                g.DrawString("设置", _titleFont, b, S(20), S(15));
+            }
+            DrawClose(g);
+
+            Color sectionColor = Color.FromArgb(122, 128, 140);
+            using (SolidBrush b = new SolidBrush(sectionColor))
+            {
+                g.DrawString("透明度", _sectionFont, b, S(20), S(58));
+                g.DrawString("面板颜色", _sectionFont, b, S(20), S(122));
+                g.DrawString("字体风格", _sectionFont, b, S(20), S(196));
+            }
+
+            string value = _appearance.Transparency + "%";
+            SizeF valueSize = g.MeasureString(value, _valueFont);
+            using (SolidBrush b = new SolidBrush(Color.FromArgb(190, 198, 212)))
+            {
+                g.DrawString(value, _valueFont, b, w - S(20) - valueSize.Width, S(56));
+            }
+            DrawSlider(g);
+            DrawSwatches(g);
+            DrawChips(g);
+            if (_pickerTarget >= 0) DrawPicker(g);
+
+            Color resetColor = _hoverReset ? Color.FromArgb(190, 198, 212) : sectionColor;
+            float resetY = _resetRect.Y + S(4);
+            using (SolidBrush b = new SolidBrush(resetColor))
+            {
+                g.DrawString("恢复默认", _resetFont, b, S(20), resetY);
+            }
+            if (_hoverReset)
+            {
+                SizeF resetSize = g.MeasureString("恢复默认", _resetFont);
+                using (Pen pen = new Pen(resetColor, 1f))
+                {
+                    g.DrawLine(pen, S(20), resetY + resetSize.Height - S(2),
+                        S(20) + resetSize.Width - S(4), resetY + resetSize.Height - S(2));
+                }
+            }
+        }
+
+        private void DrawClose(Graphics g)
+        {
+            Color color = _hoverClose ? Color.FromArgb(228, 234, 243) : Color.FromArgb(140, 146, 158);
+            float pad = S(8);
+            using (Pen pen = new Pen(color, S(1.3f)))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                g.DrawLine(pen, _closeRect.X + pad, _closeRect.Y + pad,
+                    _closeRect.Right - pad, _closeRect.Bottom - pad);
+                g.DrawLine(pen, _closeRect.Right - pad, _closeRect.Y + pad,
+                    _closeRect.X + pad, _closeRect.Bottom - pad);
+            }
+        }
+
+        private void DrawSlider(Graphics g)
+        {
+            float t = _appearance.Transparency / 100f;
+            float knobX = _trackX + _trackW * t;
+            float centerY = _trackY + S(2);
+            using (GraphicsPath track = UiDraw.RoundedRect(new RectangleF(_trackX, _trackY, _trackW, S(4)), S(2)))
+            using (SolidBrush b = new SolidBrush(Color.FromArgb(52, 57, 68)))
+            {
+                g.FillPath(b, track);
+            }
+            if (t > 0f)
+            {
+                using (GraphicsPath fill = UiDraw.RoundedRect(new RectangleF(_trackX, _trackY, Math.Max(S(4), _trackW * t), S(4)), S(2)))
+                using (SolidBrush b = new SolidBrush(Color.FromArgb(130, 158, 198)))
+                {
+                    g.FillPath(b, fill);
+                }
+            }
+            float radius = _dragStrip == 0 ? S(8) : S(7);
+            using (SolidBrush b = new SolidBrush(Color.FromArgb(228, 234, 243)))
+            {
+                g.FillEllipse(b, knobX - radius, centerY - radius, radius * 2f, radius * 2f);
+            }
+        }
+
+        private void DrawSwatches(Graphics g)
+        {
+            for (int i = 0; i < _swatchRects.Length; i++)
+            {
+                RectangleF rect = _swatchRects[i];
+                if (i < Appearance.PanelPresets.Length)
+                {
+                    using (SolidBrush b = new SolidBrush(Appearance.PanelPresets[i]))
+                    {
+                        g.FillEllipse(b, rect);
+                    }
+                }
+                else
+                {
+                    Rectangle pie = Rectangle.Round(rect);
+                    for (int s = 0; s < 12; s++)
+                    {
+                        using (SolidBrush b = new SolidBrush(UiDraw.FromHsv(s * 30f, 0.55f, 0.85f)))
+                        {
+                            g.FillPie(b, pie, s * 30, 30);
+                        }
+                    }
+                    RectangleF inner = new RectangleF(rect.X + S(5), rect.Y + S(5), rect.Width - S(10), rect.Height - S(10));
+                    Color innerColor = _appearance.PanelPreset == Appearance.CustomPanelIndex
+                        ? _appearance.CustomPanel
+                        : Color.FromArgb(32, 35, 42);
+                    using (SolidBrush b = new SolidBrush(innerColor))
+                    {
+                        g.FillEllipse(b, inner);
+                    }
+                }
+
+                bool selected = _appearance.PanelPreset == i;
+                if (selected || _hoverSwatch == i)
+                {
+                    RectangleF ring = new RectangleF(rect.X - S(3.5f), rect.Y - S(3.5f),
+                        rect.Width + S(7), rect.Height + S(7));
+                    Color ringColor = selected ? Color.FromArgb(205, 214, 228) : Color.FromArgb(110, 118, 132);
+                    using (Pen pen = new Pen(ringColor, selected ? S(1.6f) : S(1f)))
+                    {
+                        g.DrawEllipse(pen, ring);
+                    }
+                }
+            }
+        }
+
+        private void DrawChips(Graphics g)
+        {
+            for (int i = 0; i < _chipRects.Length; i++)
+            {
+                RectangleF rect = _chipRects[i];
+                bool selected = _appearance.TextPreset == i;
+                Color bg = selected ? Color.FromArgb(54, 60, 74)
+                    : (_hoverChip == i ? Color.FromArgb(48, 53, 64) : Color.FromArgb(42, 46, 56));
+                using (GraphicsPath chip = UiDraw.RoundedRect(rect, S(8)))
+                using (SolidBrush b = new SolidBrush(bg))
+                {
+                    g.FillPath(b, chip);
+                }
+                using (GraphicsPath chip = UiDraw.RoundedRect(
+                    new RectangleF(rect.X + 0.5f, rect.Y + 0.5f, rect.Width - 1, rect.Height - 1), S(8)))
+                using (Pen pen = new Pen(selected ? Color.FromArgb(130, 158, 198) : Color.FromArgb(58, 64, 76),
+                    selected ? S(1.4f) : S(1f)))
+                {
+                    g.DrawPath(pen, chip);
+                }
+
+                TextPalette palette = i < Appearance.TextPresets.Length
+                    ? Appearance.TextPresets[i]
+                    : TextPalette.FromPrimary(_appearance.CustomText);
+                SizeF aaSize = g.MeasureString("Aa", _chipFont);
+                using (SolidBrush b = new SolidBrush(palette.Primary))
+                {
+                    g.DrawString("Aa", _chipFont, b,
+                        rect.X + (rect.Width - aaSize.Width) / 2f,
+                        rect.Y + (rect.Height - aaSize.Height) / 2f);
+                }
+
+                string label = Appearance.TextPresetNames[i];
+                SizeF labelSize = g.MeasureString(label, _chipLabelFont);
+                using (SolidBrush b = new SolidBrush(selected ? Color.FromArgb(190, 198, 212) : Color.FromArgb(110, 116, 128)))
+                {
+                    g.DrawString(label, _chipLabelFont, b,
+                        rect.X + (rect.Width - labelSize.Width) / 2f, S(258));
+                }
+            }
+        }
+
+        private void DrawPicker(Graphics g)
+        {
+            string title = _pickerTarget == 0 ? "自定义面板色" : "自定义字体色";
+            using (SolidBrush b = new SolidBrush(Color.FromArgb(122, 128, 140)))
+            {
+                g.DrawString(title, _sectionFont, b, S(20), S(284));
+            }
+            Color collapseColor = _hoverCollapse ? Color.FromArgb(190, 198, 212) : Color.FromArgb(122, 128, 140);
+            using (SolidBrush b = new SolidBrush(collapseColor))
+            {
+                g.DrawString("收起", _sectionFont, b, _collapseRect.X, S(284));
+            }
+
+            Color current = _pickerTarget == 0 ? _appearance.CustomPanel : _appearance.CustomText;
+            using (SolidBrush b = new SolidBrush(current))
+            {
+                g.FillEllipse(b, _previewRect);
+            }
+            using (Pen pen = new Pen(Color.FromArgb(70, 76, 88), 1f))
+            {
+                g.DrawEllipse(pen, _previewRect);
+            }
+
+            string[] labels = { "色相", "饱和", "亮度" };
+            float[] values = { _hue / 360f, _sat, _val };
+            for (int i = 0; i < 3; i++)
+            {
+                using (SolidBrush b = new SolidBrush(Color.FromArgb(110, 116, 128)))
+                {
+                    g.DrawString(labels[i], _chipLabelFont, b, S(20), _stripYs[i] - S(5));
+                }
+                RectangleF track = new RectangleF(_stripX, _stripYs[i], _stripW, S(4));
+                using (GraphicsPath path = UiDraw.RoundedRect(track, S(2)))
+                {
+                    if (i == 0)
+                    {
+                        using (LinearGradientBrush br = new LinearGradientBrush(track, Color.White, Color.White, 0f))
+                        {
+                            ColorBlend blend = new ColorBlend();
+                            blend.Positions = new float[] { 0f, 1f / 6f, 2f / 6f, 3f / 6f, 4f / 6f, 5f / 6f, 1f };
+                            blend.Colors = new Color[]
+                            {
+                                UiDraw.FromHsv(0f, 0.7f, 0.9f), UiDraw.FromHsv(60f, 0.7f, 0.9f),
+                                UiDraw.FromHsv(120f, 0.7f, 0.9f), UiDraw.FromHsv(180f, 0.7f, 0.9f),
+                                UiDraw.FromHsv(240f, 0.7f, 0.9f), UiDraw.FromHsv(300f, 0.7f, 0.9f),
+                                UiDraw.FromHsv(360f, 0.7f, 0.9f)
+                            };
+                            br.InterpolationColors = blend;
+                            g.FillPath(br, path);
+                        }
+                    }
+                    else
+                    {
+                        Color from = i == 1 ? UiDraw.FromHsv(_hue, 0f, _val) : UiDraw.FromHsv(_hue, _sat, 0f);
+                        Color to = i == 1 ? UiDraw.FromHsv(_hue, 1f, _val) : UiDraw.FromHsv(_hue, _sat, 1f);
+                        using (LinearGradientBrush br = new LinearGradientBrush(track, from, to, 0f))
+                        {
+                            g.FillPath(br, path);
+                        }
+                    }
+                }
+                float knobX = _stripX + _stripW * values[i];
+                float centerY = _stripYs[i] + S(2);
+                float radius = _dragStrip == i + 1 ? S(7) : S(6);
+                using (SolidBrush b = new SolidBrush(Color.FromArgb(228, 234, 243)))
+                {
+                    g.FillEllipse(b, knobX - radius, centerY - radius, radius * 2f, radius * 2f);
+                }
+            }
+        }
+
+        private void SettingsMouseDown(object sender, MouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Left) return;
+            PointF p = new PointF(e.X, e.Y);
+
+            if (_closeRect.Contains(p))
+            {
+                Close();
+                return;
+            }
+            if (_resetRect.Contains(p))
+            {
+                _appearance.Reset();
+                Apply(true);
+                return;
+            }
+            for (int i = 0; i < _swatchRects.Length; i++)
+            {
+                if (_swatchRects[i].Contains(p))
+                {
+                    if (i == Appearance.CustomPanelIndex) TogglePicker(0);
+                    else
+                    {
+                        _appearance.PanelPreset = i;
+                        Apply(true);
+                    }
+                    return;
+                }
+            }
+            for (int i = 0; i < _chipRects.Length; i++)
+            {
+                if (_chipRects[i].Contains(p))
+                {
+                    if (i == Appearance.CustomTextIndex) TogglePicker(1);
+                    else
+                    {
+                        _appearance.TextPreset = i;
+                        Apply(true);
+                    }
+                    return;
+                }
+            }
+            if (_pickerTarget >= 0)
+            {
+                if (_collapseRect.Contains(p))
+                {
+                    ClosePicker();
+                    return;
+                }
+                for (int i = 0; i < _stripHits.Length; i++)
+                {
+                    if (_stripHits[i].Contains(p))
+                    {
+                        _dragStrip = i + 1;
+                        Capture = true;
+                        UpdateStrip(_dragStrip, e.X);
+                        ApplyPicker(false);
+                        return;
+                    }
+                }
+            }
+            if (_sliderHit.Contains(p))
+            {
+                _dragStrip = 0;
+                Capture = true;
+                UpdateSlider(e.X);
+                Apply(false);
+                return;
+            }
+
+            _windowDrag = true;
+            _dragOffset = new Point(Cursor.Position.X - Left, Cursor.Position.Y - Top);
+            Capture = true;
+        }
+
+        private void SettingsMouseMove(object sender, MouseEventArgs e)
+        {
+            if (_dragStrip >= 0)
+            {
+                if ((Control.MouseButtons & MouseButtons.Left) == 0)
+                {
+                    int strip = _dragStrip;
+                    _dragStrip = -1;
+                    Capture = false;
+                    if (strip == 0) Apply(true);
+                    else ApplyPicker(true);
+                    return;
+                }
+                if (_dragStrip == 0)
+                {
+                    UpdateSlider(e.X);
+                    Apply(false);
+                }
+                else
+                {
+                    UpdateStrip(_dragStrip, e.X);
+                    ApplyPicker(false);
+                }
+                return;
+            }
+            if (_windowDrag)
+            {
+                if ((Control.MouseButtons & MouseButtons.Left) == 0)
+                {
+                    _windowDrag = false;
+                    Capture = false;
+                    return;
+                }
+                Location = new Point(Cursor.Position.X - _dragOffset.X, Cursor.Position.Y - _dragOffset.Y);
+                return;
+            }
+
+            PointF p = new PointF(e.X, e.Y);
+            bool hoverClose = _closeRect.Contains(p);
+            bool hoverReset = _resetRect.Contains(p);
+            bool hoverCollapse = _pickerTarget >= 0 && _collapseRect.Contains(p);
+            int hoverSwatch = HitIndex(_swatchRects, p);
+            int hoverChip = HitIndex(_chipRects, p);
+            bool hoverSlider = _sliderHit.Contains(p);
+            bool hoverStrip = _pickerTarget >= 0 && HitIndex(_stripHits, p) >= 0;
+            if (hoverClose != _hoverClose || hoverReset != _hoverReset || hoverCollapse != _hoverCollapse ||
+                hoverSwatch != _hoverSwatch || hoverChip != _hoverChip)
+            {
+                _hoverClose = hoverClose;
+                _hoverReset = hoverReset;
+                _hoverCollapse = hoverCollapse;
+                _hoverSwatch = hoverSwatch;
+                _hoverChip = hoverChip;
+                Invalidate();
+            }
+            Cursor desired = (hoverClose || hoverReset || hoverCollapse || hoverSwatch >= 0 || hoverChip >= 0 || hoverSlider || hoverStrip)
+                ? Cursors.Hand
+                : Cursors.Default;
+            if (Cursor != desired) Cursor = desired;
+        }
+
+        private void SettingsMouseUp(object sender, MouseEventArgs e)
+        {
+            if (_dragStrip >= 0)
+            {
+                int strip = _dragStrip;
+                _dragStrip = -1;
+                Capture = false;
+                if (strip == 0) Apply(true);
+                else ApplyPicker(true);
+            }
+            if (_windowDrag)
+            {
+                _windowDrag = false;
+                Capture = false;
+            }
+        }
+
+        private void ClearHover()
+        {
+            if (_hoverClose || _hoverReset || _hoverCollapse || _hoverSwatch >= 0 || _hoverChip >= 0)
+            {
+                _hoverClose = false;
+                _hoverReset = false;
+                _hoverCollapse = false;
+                _hoverSwatch = -1;
+                _hoverChip = -1;
+                Invalidate();
+            }
+            Cursor = Cursors.Default;
+        }
+
+        private static int HitIndex(RectangleF[] rects, PointF p)
+        {
+            for (int i = 0; i < rects.Length; i++)
+            {
+                if (rects[i].Contains(p)) return i;
+            }
+            return -1;
+        }
+
+        private void UpdateSlider(float x)
+        {
+            float t = (x - _trackX) / _trackW;
+            if (t < 0f) t = 0f;
+            if (t > 1f) t = 1f;
+            _appearance.Transparency = (int)Math.Round(t * 100f);
+        }
+
+        private void TogglePicker(int target)
+        {
+            if (_pickerTarget == target)
+            {
+                ClosePicker();
+                return;
+            }
+            _pickerTarget = target;
+            Color current = target == 0 ? _appearance.CustomPanel : _appearance.CustomText;
+            float h, s, v;
+            UiDraw.ToHsv(current, out h, out s, out v);
+            _hue = h;
+            _sat = s;
+            _val = v;
+            if (target == 0) _appearance.PanelPreset = Appearance.CustomPanelIndex;
+            else _appearance.TextPreset = Appearance.CustomTextIndex;
+            UpdateLayout();
+            Apply(true);
+        }
+
+        private void ClosePicker()
+        {
+            _pickerTarget = -1;
+            _dragStrip = -1;
+            UpdateLayout();
+            Invalidate();
+        }
+
+        private void UpdateStrip(int strip, float x)
+        {
+            float t = (x - _stripX) / _stripW;
+            if (t < 0f) t = 0f;
+            if (t > 1f) t = 1f;
+            if (strip == 1) _hue = t * 360f;
+            else if (strip == 2) _sat = t;
+            else _val = t;
+        }
+
+        private void ApplyPicker(bool persist)
+        {
+            Color color = UiDraw.FromHsv(_hue, _sat, _val);
+            if (_pickerTarget == 0) _appearance.CustomPanel = color;
+            else _appearance.CustomText = color;
+            Apply(persist);
+        }
+
+        private void Apply(bool persist)
+        {
+            _app.ApplyAppearance(persist);
+            Invalidate();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _titleFont.Dispose();
+                _sectionFont.Dispose();
+                _valueFont.Dispose();
+                _chipFont.Dispose();
+                _chipLabelFont.Dispose();
+                _resetFont.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -1657,7 +2470,7 @@ namespace DeviceBatteryTray
                 if (fillWidth < Math.Max(1f, pad * 0.6f)) fillWidth = Math.Max(1f, pad * 0.6f);
                 RectangleF fill = new RectangleF(rect.X + pad, rect.Y + pad, fillWidth, bodyHeight - pad * 2f);
                 Color fillColor = charging
-                    ? Color.FromArgb(190, 208, 222, 240)
+                    ? Color.FromArgb(190, UiDraw.Lighten(color, 0.25f))
                     : Color.FromArgb(150, color.R, color.G, color.B);
                 using (SolidBrush brush = new SolidBrush(fillColor))
                 {
@@ -1690,6 +2503,71 @@ namespace DeviceBatteryTray
             {
                 g.FillPolygon(brush, points);
             }
+        }
+
+        public static Color Scale(Color c, float factor)
+        {
+            return Color.FromArgb(ClampByte(c.R * factor), ClampByte(c.G * factor), ClampByte(c.B * factor));
+        }
+
+        public static Color Lighten(Color c, float amount)
+        {
+            return Color.FromArgb(
+                ClampByte(c.R + (255 - c.R) * amount),
+                ClampByte(c.G + (255 - c.G) * amount),
+                ClampByte(c.B + (255 - c.B) * amount));
+        }
+
+        public static Color Mix(Color a, Color b, float amount)
+        {
+            return Color.FromArgb(
+                ClampByte(a.R + (b.R - a.R) * amount),
+                ClampByte(a.G + (b.G - a.G) * amount),
+                ClampByte(a.B + (b.B - a.B) * amount));
+        }
+
+        public static Color FromHsv(float hue, float saturation, float value)
+        {
+            int hi = (int)Math.Floor(hue / 60f) % 6;
+            float f = hue / 60f - (float)Math.Floor(hue / 60f);
+            float p = value * (1f - saturation);
+            float q = value * (1f - f * saturation);
+            float t = value * (1f - (1f - f) * saturation);
+            float r, g, b;
+            switch (hi)
+            {
+                case 0: r = value; g = t; b = p; break;
+                case 1: r = q; g = value; b = p; break;
+                case 2: r = p; g = value; b = t; break;
+                case 3: r = p; g = q; b = value; break;
+                case 4: r = t; g = p; b = value; break;
+                default: r = value; g = p; b = q; break;
+            }
+            return Color.FromArgb(ClampByte(r * 255f), ClampByte(g * 255f), ClampByte(b * 255f));
+        }
+
+        public static void ToHsv(Color c, out float hue, out float saturation, out float value)
+        {
+            float r = c.R / 255f;
+            float g = c.G / 255f;
+            float b = c.B / 255f;
+            float max = Math.Max(r, Math.Max(g, b));
+            float min = Math.Min(r, Math.Min(g, b));
+            float delta = max - min;
+            value = max;
+            saturation = max <= 0f ? 0f : delta / max;
+            if (delta <= 0f) hue = 0f;
+            else if (max == r) hue = 60f * (((g - b) / delta) % 6f);
+            else if (max == g) hue = 60f * ((b - r) / delta + 2f);
+            else hue = 60f * ((r - g) / delta + 4f);
+            if (hue < 0f) hue += 360f;
+        }
+
+        private static byte ClampByte(float v)
+        {
+            if (v < 0f) return 0;
+            if (v > 255f) return 255;
+            return (byte)Math.Round(v);
         }
 
         public static void DrawCheck(Graphics g, RectangleF rect, Color color, float width)
@@ -1848,30 +2726,95 @@ namespace DeviceBatteryTray
             catch { }
         }
 
-        private static string GlassPath()
+        private static string SettingsPath()
         {
             string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DeviceBatteryTray");
             Directory.CreateDirectory(dir);
-            return Path.Combine(dir, "glass-level.txt");
+            return Path.Combine(dir, "settings.txt");
         }
 
-        public static int LoadGlassLevel()
+        public static Appearance LoadAppearance()
+        {
+            Appearance appearance = Appearance.CreateDefault();
+            try
+            {
+                string path = SettingsPath();
+                if (!File.Exists(path))
+                {
+                    MigrateGlassLevel(appearance);
+                    return appearance;
+                }
+                string[] lines = File.ReadAllLines(path);
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    int eq = lines[i].IndexOf('=');
+                    if (eq <= 0) continue;
+                    string key = lines[i].Substring(0, eq).Trim();
+                    string value = lines[i].Substring(eq + 1).Trim();
+                    int number;
+                    if (key == "transparency" && int.TryParse(value, out number))
+                        appearance.Transparency = Math.Max(0, Math.Min(100, number));
+                    else if (key == "panel" && int.TryParse(value, out number))
+                        appearance.PanelPreset = Math.Max(0, Math.Min(Appearance.CustomPanelIndex, number));
+                    else if (key == "text" && int.TryParse(value, out number))
+                        appearance.TextPreset = Math.Max(0, Math.Min(Appearance.CustomTextIndex, number));
+                    else if (key == "panelCustom") appearance.CustomPanel = ParseColor(value, appearance.CustomPanel);
+                    else if (key == "textCustom") appearance.CustomText = ParseColor(value, appearance.CustomText);
+                }
+            }
+            catch { }
+            return appearance;
+        }
+
+        public static void SaveAppearance(Appearance appearance)
         {
             try
             {
-                string path = GlassPath();
-                if (!File.Exists(path)) return 2;
-                int level;
-                if (int.TryParse(File.ReadAllText(path).Trim(), out level) && level >= 0 && level <= 3)
-                    return level;
+                StringBuilder sb = new StringBuilder();
+                sb.AppendLine("transparency=" + appearance.Transparency);
+                sb.AppendLine("panel=" + appearance.PanelPreset);
+                sb.AppendLine("panelCustom=" + FormatColor(appearance.CustomPanel));
+                sb.AppendLine("text=" + appearance.TextPreset);
+                sb.AppendLine("textCustom=" + FormatColor(appearance.CustomText));
+                File.WriteAllText(SettingsPath(), sb.ToString());
             }
             catch { }
-            return 2;
         }
 
-        public static void SaveGlassLevel(int level)
+        private static string FormatColor(Color c)
         {
-            try { File.WriteAllText(GlassPath(), level.ToString()); } catch { }
+            return c.R + "," + c.G + "," + c.B;
+        }
+
+        private static Color ParseColor(string text, Color fallback)
+        {
+            string[] parts = text.Split(',');
+            if (parts.Length != 3) return fallback;
+            int r, g, b;
+            if (!int.TryParse(parts[0].Trim(), out r) ||
+                !int.TryParse(parts[1].Trim(), out g) ||
+                !int.TryParse(parts[2].Trim(), out b)) return fallback;
+            if (r < 0 || r > 255 || g < 0 || g > 255 || b < 0 || b > 255) return fallback;
+            return Color.FromArgb(r, g, b);
+        }
+
+        private static void MigrateGlassLevel(Appearance appearance)
+        {
+            try
+            {
+                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DeviceBatteryTray");
+                string oldPath = Path.Combine(dir, "glass-level.txt");
+                if (!File.Exists(oldPath)) return;
+                int level;
+                if (int.TryParse(File.ReadAllText(oldPath).Trim(), out level) && level >= 0 && level <= 3)
+                {
+                    int[] mapped = { 61, 43, 22, 8 };
+                    appearance.Transparency = mapped[level];
+                    SaveAppearance(appearance);
+                }
+                File.Delete(oldPath);
+            }
+            catch { }
         }
     }
 
